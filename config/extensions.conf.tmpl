@@ -1,0 +1,69 @@
+[general]
+static=yes
+writeprotect=no
+clearglobalvars=no
+
+[from-internal]
+exten => _[+0-9].,1,NoOp(Calling out via EC20: ${EXTEN})
+same => n,Dial(Quectel/quectel0/${EXTEN},60)
+same => n,Hangup()
+
+[incoming-mobile]
+exten => sms,1,Verbose(1,Incoming SMS from ${CALLERID(num)})
+same => n,Set(SMS_FROM=${FILTER(0-9A-Za-z+_-,${CALLERID(num)})})
+same => n,Set(SMS_FROM=${IF($["${SMS_FROM}" != ""]?${SMS_FROM}:unknown)})
+same => n,Set(SMS_TEXT=${BASE64_DECODE(${SMS_BASE64})})
+same => n,Set(MESSAGE(body)=${SMS_TEXT})
+same => n,Set(MSG_STATUS=FAILED)
+same => n,Set(SMS_RETRY=0)
+same => n(sms_check),Set(CONTACTS=${PJSIP_DIAL_CONTACTS(__SIP_USER__)})
+same => n,GotoIf($["${CONTACTS}" != ""]?sms_send)
+same => n,Set(SMS_RETRY=$[${SMS_RETRY} + 1])
+same => n,GotoIf($[${SMS_RETRY} > 3]?notify_step)
+same => n,Wait(3)
+same => n,Goto(sms_check)
+same => n(sms_send),MessageSend(pjsip:__SIP_USER__,"${SMS_FROM}" <sip:${SMS_FROM}@__VPS_PUBLIC_IP__>)
+same => n,Set(MSG_STATUS=${MESSAGE_SEND_STATUS})
+same => n,Verbose(1,MessageSend to __SIP_USER__ status: ${MSG_STATUS})
+same => n(notify_step),System(/usr/bin/python3 /etc/asterisk/scripts/notify.py sms "${SMS_FROM}" "${SMS_BASE64}" "${QUECTELNAME}" "${MSG_STATUS}" &)
+same => n,Hangup()
+
+exten => ussd,1,Verbose(1,Incoming USSD: ${BASE64_DECODE(${USSD_BASE64})})
+same => n,Hangup()
+
+exten => report,1,Hangup()
+
+; 当 SIM 卡内写入了本机号码时，chan_quectel 会路由到本机号码而不是 s
+exten => _[+0-9].,1,Goto(s,1)
+
+exten => s,1,Verbose(1,Incoming call from ${CALLERID(num)})
+same => n,Set(CLEAN_NUM=${FILTER(0-9+,${CALLERID(num)})})
+same => n,Set(CID_LABEL=${SHELL(/usr/bin/python3 /etc/asterisk/scripts/callerid.py "${CLEAN_NUM}")})
+same => n,Set(CID_LABEL=${STRREPLACE(CID_LABEL,\n,)})
+same => n,Set(CID_LABEL=${STRREPLACE(CID_LABEL,\r,)})
+same => n,Set(CID_NAME=${IF($["${CID_LABEL}" != ""]?${CLEAN_NUM} ${CID_LABEL}:${CLEAN_NUM})})
+same => n,Set(CALLERID(all)="${CID_NAME}" <${CLEAN_NUM}>)
+same => n,System(/usr/bin/python3 /etc/asterisk/scripts/notify.py call "${CLEAN_NUM}" "" "${QUECTELNAME}" "${CID_LABEL}" &)
+same => n,Set(MAX_RETRIES=6)
+same => n,Set(COUNTER=0)
+same => n(check_reg),Set(CONTACTS=${PJSIP_DIAL_CONTACTS(__SIP_USER__)})
+same => n,GotoIf($["${CONTACTS}" != ""]?dial_now)
+same => n,Set(COUNTER=$[${COUNTER} + 1])
+same => n,GotoIf($[${COUNTER} >= ${MAX_RETRIES}]?timeout)
+same => n,Ringing()
+same => n,Wait(3)
+same => n,Goto(check_reg)
+same => n(dial_now),Dial(${CONTACTS},45)
+same => n,Hangup()
+same => n(timeout),Verbose(1,Extension __SIP_USER__ did not register in time)
+same => n,Hangup()
+
+[messages]
+exten => _[+0-9].,1,NoOp(Outbound SIP MESSAGE to ${EXTEN})
+same => n,Set(DEST=${FILTER(0-9+,${EXTEN})})
+same => n,Set(MSG_BODY=${MESSAGE(body)})
+same => n,GotoIf($["${MSG_BODY}" = ""]?done)
+same => n,Verbose(1,Sending SMS via quectel0 to ${DEST})
+same => n,QuectelSendSMS(quectel0,${DEST},${MSG_BODY},1440,no,sipmsg)
+same => n,System(/usr/bin/python3 /etc/asterisk/scripts/notify.py sms_out "${DEST}" "${BASE64_ENCODE(${MSG_BODY})}" "quectel0" &)
+same => n(done),Hangup()

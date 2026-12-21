@@ -1,0 +1,42 @@
+services:
+  ec20-gateway:
+    container_name: ec20-gateway
+    build:
+      context: .
+      args:
+        APT_MIRROR: mirrors.aliyun.com
+    restart: unless-stopped
+    privileged: true
+    # cgroup v2 反 Swap 硬锁：保证 8GB 机械盘 NAS 跑满 Immich/转码/索引时不卡电话
+    mem_limit: 384m
+    memswap_limit: 384m
+    mem_reservation: 128m
+    cpu_shares: 2048
+    oom_score_adj: -500
+    env_file:
+      - .env
+    dns:
+      - 223.5.5.5
+      - 119.29.29.29
+    sysctls:
+      - net.ipv4.conf.all.rp_filter=2
+    devices:
+      - /dev/ttyUSB0:/dev/ttyUSB0
+      - /dev/ttyUSB1:/dev/ttyUSB1
+      - /dev/ttyUSB2:/dev/ttyUSB2
+      - /dev/ttyUSB3:/dev/ttyUSB3
+      - /dev/snd:/dev/snd
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      - ./config/modules.conf:/etc/asterisk/modules.conf:ro
+      - ./config/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./config/quectel.conf:/etc/asterisk/quectel.conf:ro
+      - ./config/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ./config/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./config/logger.conf:/etc/asterisk/logger.conf:ro
+      - ./scripts:/etc/asterisk/scripts:ro
+      - ./certs:/etc/letsencrypt
+      - ./wg:/etc/wireguard:ro
+      - ./fail2ban/asterisk.conf:/etc/fail2ban/jail.d/asterisk.conf:ro
+      - ./logs:/var/log/asterisk
+      - ./smsdb:/var/lib/asterisk/smsdb

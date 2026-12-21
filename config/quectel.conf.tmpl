@@ -1,0 +1,27 @@
+[general]
+interval=15
+smsdb=/dev/shm/smsdb
+csmsttl=600
+
+[defaults]
+context=incoming-mobile
+group=0
+rxgain=0
+txgain=0
+autodeletesms=yes
+; 重要：在 myleo1/asterisk-chan-quectel-lts 中，resetquectel=yes 实际发送 AT^DSCI=1
+; 必须保持 yes，否则无法收到通话接通/挂断状态，导致来电无声且线路卡在 Ring
+resetquectel=yes
+usecallingpres=yes
+callingpres=allowed_passed_screen
+disablesms=no
+language=en
+callwaiting=yes
+disable=no
+initstate=start
+dtmf=relax
+
+[quectel0]
+data=__EC20_DATA_PORT__
+quec_uac=1
+alsadev=__EC20_ALSA_DEV__

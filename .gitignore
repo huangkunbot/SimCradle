@@ -1,0 +1,16 @@
+.env
+certs/
+wg/
+vps/wg0.conf
+logs/
+smsdb/
+config/pjsip.conf
+config/quectel.conf
+config/extensions.conf
+scripts/notify.env
+scripts/phone.dat
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+.DS_Store

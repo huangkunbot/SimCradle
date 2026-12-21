@@ -1,0 +1,28 @@
+[Interface]
+PrivateKey = __WG_VPS_PRIVKEY__
+Address = __WG_VPS_IP__/24
+ListenPort = __WG_PORT__
+MTU = __WG_MTU__
+
+# 注意：阿里云/腾讯云 VPC 网卡是内网 IP 1:1 映射公网 IP，必须用 -i eth0 匹配，切勿写 -d <公网IP>
+# 注意：入站不做 MASQUERADE，以保留真实客户端 IP 供 Asterisk / Fail2ban 审计与封禁
+PostUp = iptables -t nat -A PREROUTING -i eth0 -p tcp --dport __SIP_TLS_PORT__ -j DNAT --to-destination __WG_NAS_IP__:__SIP_TLS_PORT__
+PostUp = iptables -t nat -A PREROUTING -i eth0 -p udp --dport __RTP_START__:__RTP_END__ -j DNAT --to-destination __WG_NAS_IP__:__RTP_START__-__RTP_END__
+PostUp = iptables -t nat -A POSTROUTING -s __WG_NAS_IP__/32 -o eth0 -j MASQUERADE
+PostUp = iptables -A FORWARD -i eth0 -o wg0 -p tcp -d __WG_NAS_IP__ --dport __SIP_TLS_PORT__ -j ACCEPT
+PostUp = iptables -A FORWARD -i eth0 -o wg0 -p udp -d __WG_NAS_IP__ --dport __RTP_START__:__RTP_END__ -j ACCEPT
+PostUp = iptables -A FORWARD -i wg0 -o eth0 -j ACCEPT
+PostUp = iptables -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+PostDown = iptables -t nat -D PREROUTING -i eth0 -p tcp --dport __SIP_TLS_PORT__ -j DNAT --to-destination __WG_NAS_IP__:__SIP_TLS_PORT__
+PostDown = iptables -t nat -D PREROUTING -i eth0 -p udp --dport __RTP_START__:__RTP_END__ -j DNAT --to-destination __WG_NAS_IP__:__RTP_START__-__RTP_END__
+PostDown = iptables -t nat -D POSTROUTING -s __WG_NAS_IP__/32 -o eth0 -j MASQUERADE
+PostDown = iptables -D FORWARD -i eth0 -o wg0 -p tcp -d __WG_NAS_IP__ --dport __SIP_TLS_PORT__ -j ACCEPT
+PostDown = iptables -D FORWARD -i eth0 -o wg0 -p udp -d __WG_NAS_IP__ --dport __RTP_START__:__RTP_END__ -j ACCEPT
+PostDown = iptables -D FORWARD -i wg0 -o eth0 -j ACCEPT
+PostDown = iptables -D FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+[Peer]
+PublicKey = __WG_NAS_PUBKEY__
+PresharedKey = __WG_PSK__
+AllowedIPs = __WG_NAS_IP__/32
