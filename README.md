@@ -148,7 +148,7 @@ docker exec ec20-gateway fail2ban-client status asterisk
 
 | 侧 | 脚本 | 检查项 |
 | :--- | :--- | :--- |
-| **NAS 宿主**（用户级 systemd 循环，约 60s） | `monitor/monitor.py` | 容器存活/重启；模组状态（`GSM not registered` 等）、`Ring/Dialing/SMS` 长时间卡死、RSSI 过低；WireGuard 握手 + `ping 10.66.0.1`；fail2ban 封禁数；TLS 证书有效期；`events.log` 新增 `sip=FAILED` / `LATE_SUCCESS` 延迟过长；VPS 公网 TCP 探测；`/volume1` `/volume2` 磁盘占用 |
+| **NAS 宿主**（用户级 systemd 循环，约 60s） | `monitor/monitor.py` | 容器存活/重启；**宿主负载/内存压力**（`load1 > max(8, 2×核数)`、`MemAvailable < 512 MB` 或 `PSI memory full avg10 ≥ 20%`）；**`docker exec` 批处理耗时 > 5s**（Immich 等后台任务拖慢网关的预警；`docker inspect` 超时单独告警，不再误报容器未运行）；模组状态（`GSM not registered` 等）、`Ring/Dialing/SMS` 长时间卡死、RSSI 过低；WireGuard 握手 + `ping 10.66.0.1`；fail2ban 封禁数；TLS 证书有效期；`events.log` 新增 `sip=FAILED` / `LATE_SUCCESS` 延迟过长；VPS 公网 TCP 探测；`/volume1` `/volume2` 磁盘占用 |
 | **VPS**（`/etc/cron.d` 每分钟） | `vps/watchdog.py` | WireGuard 最近握手超时（NAS 关机/断网/容器停止时由 VPS 侧告警）；隧道通但 `10.66.0.2:52060` TCP/TLS 探测失败（Asterisk 故障）；VPS 自身 `wg0` / `ip_forward` / DNAT 规则 / 磁盘 |
 
 两侧互为盲区补位：NAS 侧断网或网关容器停止时由 VPS 侧告警；VPS 宕机时由 NAS 宿主侧 `vps_public` 告警（走家庭宽带，不依赖隧道）。

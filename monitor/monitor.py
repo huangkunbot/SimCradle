@@ -46,9 +46,19 @@ CERT_MIN_DAYS = 14
 F2B_BANNED_MAX = 20
 DISK_MAX_PERCENT = 90.0
 SMS_LATE_ALERT_AFTER = 120
+DOCKER_INSPECT_TIMEOUT = 15
 DOCKER_EXEC_TIMEOUT = 30
+EXEC_SLOW_AFTER = 5.0           # docker exec batch round-trip; baseline ~0.3-0.6s, immich storm 6.5-17s
+HOST_LOAD_MAX = 8.0             # load1 alert floor; effective = max(HOST_LOAD_MAX, ncpu * HOST_LOAD_PER_CPU)
+HOST_LOAD_PER_CPU = 2.0
+HOST_MEM_AVAILABLE_MIN_MB = 512
+HOST_PSI_MEM_FULL_MAX = 20.0
 EVENTS_READ_MAX_BYTES = 1048576
 LOG_MAX_BYTES = 1048576
+
+PROC_LOADAVG = "/proc/loadavg"
+PROC_MEMINFO = "/proc/meminfo"
+PROC_PRESSURE_MEMORY = "/proc/pressure/memory"
 
 ABNORMAL_STATE_PREFIXES = ("GSM not re", "Not connec", "Not initia", "Stopped")
 TRANSIENT_BUSY_STATES = {"Ring", "Waiting", "Dialing", "SMS"}
@@ -266,6 +276,44 @@ def disk_percent(path):
     return (used * 100.0 / total) if total else 0.0
 
 
+def read_host_metrics():
+    load1 = None
+    try:
+        with open(PROC_LOADAVG, "r", encoding="utf-8") as f:
+            load1 = float(f.read().split()[0])
+    except Exception:
+        pass
+    mem_available_mb = None
+    try:
+        with open(PROC_MEMINFO, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    mem_available_mb = int(line.split()[1]) / 1024.0
+                    break
+    except Exception:
+        pass
+    psi_mem_full10 = None
+    try:
+        with open(PROC_PRESSURE_MEMORY, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("full"):
+                    m = re.search(r"avg10=([\d.]+)", line)
+                    if m:
+                        psi_mem_full10 = float(m.group(1))
+                    break
+    except Exception:
+        pass
+    return {
+        "load1": load1,
+        "mem_available_mb": mem_available_mb,
+        "psi_mem_full10": psi_mem_full10,
+    }
+
+
+def fmt_metric(v, spec="{:.1f}"):
+    return "N/A" if v is None else spec.format(v)
+
+
 def scan_events(state):
     alerts = []
     try:
@@ -325,22 +373,51 @@ def run_container_checks(book, state, now):
     container_running = False
     started_at = ""
     restart_count = -1
+    inspect_err = None
     try:
         r = subprocess.run(
             [DOCKER, "inspect", "-f", "{{.State.Running}}|{{.State.StartedAt}}|{{.RestartCount}}", CONTAINER],
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=DOCKER_INSPECT_TIMEOUT,
         )
-        out = r.stdout.strip()
-        if r.returncode == 0 and out:
-            parts = out.split("|")
-            container_running = parts[0] == "true"
-            started_at = parts[1] if len(parts) > 1 else ""
-            if len(parts) > 2 and parts[2].isdigit():
-                restart_count = int(parts[2])
+        if r.returncode != 0:
+            err = (r.stderr or "").strip()[:200] or f"rc={r.returncode}"
+            if "No such" not in err:
+                inspect_err = err
+        else:
+            out = r.stdout.strip()
+            if out:
+                parts = out.split("|")
+                container_running = parts[0] == "true"
+                started_at = parts[1] if len(parts) > 1 else ""
+                if len(parts) > 2 and parts[2].isdigit():
+                    restart_count = int(parts[2])
+            else:
+                inspect_err = "docker inspect 输出为空"
+    except subprocess.TimeoutExpired:
+        inspect_err = f"docker inspect 超过 {DOCKER_INSPECT_TIMEOUT}s 未返回"
     except Exception as e:
-        log(f"docker inspect error: {e}")
+        inspect_err = str(e)
+
+    if inspect_err is not None:
+        log(f"docker inspect error: {inspect_err}")
+        book.check(
+            "docker_inspect",
+            False,
+            name="docker inspect 响应",
+            title="⚠️ docker inspect 超时/失败（NAS 宿主可能高负载）",
+            body=f"{inspect_err}\n无法确认容器状态，本轮跳过容器内检查。\n时间: {now_str(now)}",
+            critical=False,
+        )
+        return None
+    book.check(
+        "docker_inspect",
+        True,
+        name="docker inspect 响应",
+        title="⚠️ docker inspect 超时/失败（NAS 宿主可能高负载）",
+        critical=False,
+    )
 
     book.check(
         "container",
@@ -351,7 +428,7 @@ def run_container_checks(book, state, now):
         critical=True,
     )
     if not container_running:
-        return
+        return None
 
     prev_started = state.get("container_started_at")
     if prev_started and started_at and started_at != prev_started:
@@ -366,6 +443,8 @@ def run_container_checks(book, state, now):
 
     sections = {}
     exec_err = None
+    exec_elapsed = None
+    t0 = time.monotonic()
     try:
         r = subprocess.run(
             [DOCKER, "exec", CONTAINER, "sh", "-c", CONTAINER_SCRIPT],
@@ -373,12 +452,15 @@ def run_container_checks(book, state, now):
             text=True,
             timeout=DOCKER_EXEC_TIMEOUT,
         )
+        exec_elapsed = time.monotonic() - t0
         sections = split_sections(r.stdout)
         if r.returncode != 0 and not sections:
             exec_err = (r.stderr or "").strip()[:200] or f"rc={r.returncode}"
     except subprocess.TimeoutExpired:
+        exec_elapsed = time.monotonic() - t0
         exec_err = f"docker exec 超过 {DOCKER_EXEC_TIMEOUT}s 未返回"
     except Exception as e:
+        exec_elapsed = time.monotonic() - t0
         exec_err = str(e)
 
     book.check(
@@ -390,7 +472,20 @@ def run_container_checks(book, state, now):
         critical=False,
     )
     if exec_err is not None:
-        return
+        return exec_elapsed
+
+    book.check(
+        "exec_slow",
+        exec_elapsed <= EXEC_SLOW_AFTER,
+        name="EC20 容器响应耗时",
+        title=f"⚠️ EC20 容器响应变慢（docker exec {exec_elapsed:.1f}s）",
+        body=(
+            f"docker exec 健康检查批处理耗时 {exec_elapsed:.2f}s（阈值 {EXEC_SLOW_AFTER:.0f}s，正常约 0.2–0.6s）。\n"
+            f"常见原因：NAS 宿主高负载/内存压力（如 Immich 缩略图或索引任务），可能拖累通话/短信延迟。\n"
+            f"时间: {now_str(now)}"
+        ),
+        critical=False,
+    )
 
     # --- modem state / RSSI ---
     q = parse_quectel(sections.get("QUECTEL", ""))
@@ -484,6 +579,7 @@ def run_container_checks(book, state, now):
             body=f"阈值 {CERT_MIN_DAYS} 天，请检查容器内 certbot renew 是否正常。\n时间: {now_str(now)}",
             critical=False,
         )
+    return exec_elapsed
 
 
 def main():
@@ -521,7 +617,34 @@ def main():
     book = AlertBook(state, bark_url, now)
 
     # container-dependent checks
-    run_container_checks(book, state, now)
+    exec_elapsed = run_container_checks(book, state, now)
+
+    # host-side: load / memory pressure (immich-style storms slow the gateway down)
+    hm = read_host_metrics()
+    ncpu = os.cpu_count() or 1
+    load_max = max(HOST_LOAD_MAX, ncpu * HOST_LOAD_PER_CPU)
+    load_bad = hm["load1"] is not None and hm["load1"] > load_max
+    mem_bad = (
+        hm["mem_available_mb"] is not None
+        and hm["mem_available_mb"] < HOST_MEM_AVAILABLE_MIN_MB
+    )
+    psi_bad = (
+        hm["psi_mem_full10"] is not None
+        and hm["psi_mem_full10"] >= HOST_PSI_MEM_FULL_MAX
+    )
+    book.check(
+        "host_load",
+        not (load_bad or mem_bad or psi_bad),
+        name="NAS 宿主负载/内存压力",
+        title="⚠️ NAS 宿主负载过高，可能拖累 EC20",
+        body=(
+            f"load1: {fmt_metric(hm['load1'], '{:.2f}')}（阈值 {load_max:.0f}，{ncpu} 核）\n"
+            f"MemAvailable: {fmt_metric(hm['mem_available_mb'], '{:.0f}')} MB（阈值 ≥ {HOST_MEM_AVAILABLE_MIN_MB} MB）\n"
+            f"PSI memory full avg10: {fmt_metric(hm['psi_mem_full10'])}%（阈值 < {HOST_PSI_MEM_FULL_MAX:.0f}%）\n"
+            f"通常由 Immich 等后台任务引起，可能拖累通话/短信延迟。\n时间: {now_str(now)}"
+        ),
+        critical=False,
+    )
 
     # host-side: VPS public reachability (independent of the container tunnel)
     mcfg = load_env(MONITOR_ENV)
@@ -587,6 +710,10 @@ def main():
     log(
         f"run: container={'up' if state.get('checks', {}).get('container', {}).get('fails', 1) == 0 else 'DOWN'}"
         f" pushed={book.sent} offset={state.get('events_offset')}"
+        f" exec={fmt_metric(exec_elapsed, '{:.2f}s')}"
+        f" load1={fmt_metric(hm['load1'], '{:.2f}')}"
+        f" avail={fmt_metric(hm['mem_available_mb'], '{:.0f}MB')}"
+        f" psi_full10={fmt_metric(hm['psi_mem_full10'])}"
     )
     return 0
 
