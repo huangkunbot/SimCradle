@@ -14,3 +14,8 @@ scripts/phone.dat
 *.db-shm
 __pycache__/
 .DS_Store
+monitor/monitor.env
+monitor/state.json
+monitor/*.lock
+monitor/*.log
+vps/bark.env

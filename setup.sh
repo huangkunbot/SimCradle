@@ -56,7 +56,7 @@ fi
 
 gen_wg_keys
 
-mkdir -p wg vps certs logs smsdb config scripts
+mkdir -p wg vps certs logs smsdb config scripts monitor
 
 # Render config/pjsip.conf
 sed \
@@ -97,6 +97,12 @@ TG_CHAT_ID=${TG_CHAT_ID:-}
 EOF
 chmod 600 scripts/notify.env
 
+# Render monitor/monitor.env (host-side monitor config; BARK_URL comes from scripts/notify.env)
+cat > monitor/monitor.env <<EOF
+VPS_PUBLIC_IP=${VPS_PUBLIC_IP}
+VPS_PROBE_PORT=${VPS_PROBE_PORT:-22}
+EOF
+
 # Render wg/wg0.conf (NAS container)
 cat > wg/wg0.conf <<EOF
 [Interface]
@@ -134,7 +140,7 @@ EOF
   chmod 600 certs/cloudflare.ini
 fi
 
-chmod +x entrypoint.sh vps/setup_vps.sh scripts/*.py
+chmod +x entrypoint.sh vps/setup_vps.sh scripts/*.py monitor/monitor.py vps/watchdog.py
 
 # Download offline phone.dat database
 if [ "${SKIP_PHONEDAT}" -ne 1 ] && [ ! -f scripts/phone.dat ]; then
@@ -151,3 +157,4 @@ echo "  2. 在 VPS 云安全组放行：TCP ${SIP_TLS_PORT:-52060}、UDP ${RTP_S
 echo "  3. 若家里路由器有 OpenClash/旁路由，请将 VPS IP ${VPS_PUBLIC_IP} 加入直连绕过"
 echo "  4. 在 NAS 上运行：docker compose up -d --build"
 echo "  5. Groundwire 填写：Domain=${VPS_PUBLIC_IP}:${SIP_TLS_PORT:-52060}, Username=${SIP_USER:-1001}, Password=<见 config/pjsip.conf>, Transport=tls (sip), SDES=Required"
+echo "  6. （可选）开启异常监控（Bark 告警）：见 README「可选：异常监控（Bark 告警）」"

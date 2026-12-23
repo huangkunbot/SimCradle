@@ -1,6 +1,6 @@
 # SimCradle
 
-> 把实体 SIM 卡安放在家里 NAS 上的个人远程蜂窝网关（Quectel EC20 + Asterisk + CallKit + WireGuard）。
+> 把实体 SIM 卡安放在家里 NAS 上的个人远程蜂窝网关（Quectel EC20 + Asterisk + CallKit + WireGuard + Bark 双向异常监控）。
 
 把一张实体 SIM 卡插进家里 **绿联 UGOS Pro / 通用 x86_64 NAS** 上的 **Quectel EC20** 4G 模组里，出门在外只带一部 **iPhone**（纯 5G / Wi-Fi / 锁屏杀后台），即可实现：
 
@@ -9,6 +9,7 @@
 - **陌生来电实时识别**（内置离线 `phone.dat` **49 万+ 省市号段** + 常见客服热线 + 360 在线骚扰/快递/企业标记 + SQLite 缓存 + `1.2s` 硬超时兜底，锁屏同时显示 **`号码 + 识别标签`**）
 - **Bark 自动兜底与多语言验证码助手**（默认 `BARK_SMS_MODE=fallback_only`：全部短信含验证码统一由 Groundwire 接收，iOS 可直接读取 Groundwire 通知中的验证码；仅在 SIP 推送失败时自动兜底推 Bark，并支持 **简繁中文 / 日文 / 英文** 及 `G-123456` / `123-456` / `123 456` 拆分码置顶与一键复制）
 - **无公网 IP 友好 & 高负载防卡死**（容器内 WireGuard 隧道 + 国内便宜 VPS 纯 DNAT 保留真实 IP + cgroup v2 硬锁禁止 Swap）
+- **异常监控 + 恢复通知**（NAS 宿主侧 `monitor/monitor.py` + VPS 侧 `vps/watchdog.py` 双向 deadman，模组/信号/隧道/短信投递/证书/fail2ban/磁盘异常与恢复推送到 Bark 独立分组「EC20 监控」）
 
 > 本项目底层 4G 驱动基于并致谢上游开源项目 [`myleo1/asterisk-chan-quectel-lts`](https://github.com/myleo1/asterisk-chan-quectel-lts)，整体思路参考并致谢 [`myleo1/SimGo`](https://github.com/myleo1/SimGo)。
 
@@ -141,6 +142,71 @@ docker exec ec20-gateway fail2ban-client status asterisk
 
 ---
 
+## 可选：异常监控（Bark 告警）
+
+网关自带双向 deadman 监控，异常与恢复都通过 **Bark 独立分组「EC20 监控」** 推送（与短信/来电通知分组分离，便于单独静音）。防抖设计：连续 2 次检查失败才告警、持续异常每 1 小时提醒、恢复时推送「已恢复」，避免抖动刷屏。
+
+| 侧 | 脚本 | 检查项 |
+| :--- | :--- | :--- |
+| **NAS 宿主**（用户级 systemd 循环，约 60s） | `monitor/monitor.py` | 容器存活/重启；模组状态（`GSM not registered` 等）、`Ring/Dialing/SMS` 长时间卡死、RSSI 过低；WireGuard 握手 + `ping 10.66.0.1`；fail2ban 封禁数；TLS 证书有效期；`events.log` 新增 `sip=FAILED` / `LATE_SUCCESS` 延迟过长；VPS 公网 TCP 探测；`/volume1` `/volume2` 磁盘占用 |
+| **VPS**（`/etc/cron.d` 每分钟） | `vps/watchdog.py` | WireGuard 最近握手超时（NAS 关机/断网/容器停止时由 VPS 侧告警）；隧道通但 `10.66.0.2:52060` TCP/TLS 探测失败（Asterisk 故障）；VPS 自身 `wg0` / `ip_forward` / DNAT 规则 / 磁盘 |
+
+两侧互为盲区补位：NAS 侧断网或网关容器停止时由 VPS 侧告警；VPS 宕机时由 NAS 宿主侧 `vps_public` 告警（走家庭宽带，不依赖隧道）。
+
+### 部署（NAS 宿主侧）
+
+1. 复制 `monitor/monitor.py` 到 `<网关目录>/monitor/monitor.py`，并写入 `<网关目录>/monitor/monitor.env`（`setup.sh` 已自动生成）：
+   ```ini
+   VPS_PUBLIC_IP=<你的 VPS 公网 IP>
+   VPS_PROBE_PORT=22
+   ```
+   `BARK_URL` 复用 `scripts/notify.env`，无需重复配置。
+2. 以普通用户创建 `~/.config/systemd/user/ec20-monitor.service`：
+   ```ini
+   [Unit]
+   Description=EC20 gateway host-side monitor loop
+   After=network-online.target
+
+   [Service]
+   Type=simple
+   ExecStart=/bin/sh -c 'while true; do /usr/bin/python3 <网关目录>/monitor/monitor.py; sleep 60; done'
+   Restart=always
+   RestartSec=30
+   StandardOutput=null
+   StandardError=journal
+
+   [Install]
+   WantedBy=default.target
+   ```
+   然后执行：
+   ```bash
+   loginctl enable-linger "$USER"        # 让用户级 systemd 在无人登录 / 重启后常驻
+   systemctl --user daemon-reload
+   systemctl --user enable --now ec20-monitor.service
+   ```
+   > 部分商用 NAS（如绿联 UGOS Pro）去掉了 `crontab` 的 setuid 位且无免密 sudo，普通用户无法写系统 crontab，因此用 user systemd + linger 常驻；若宿主机可直接用 crontab，写成每分钟执行 `python3 <网关目录>/monitor/monitor.py` 亦可。
+3. 测试：`python3 <网关目录>/monitor/monitor.py --test-push` 应向 Bark「EC20 监控」分组推送一条测试消息。
+
+### 部署（VPS 侧）
+
+```bash
+mkdir -p /opt/ec20-monitor
+cp vps/watchdog.py /opt/ec20-monitor/watchdog.py
+printf 'BARK_URL=%s\n' '<你的 Bark URL>' > /opt/ec20-monitor/bark.env
+chmod 600 /opt/ec20-monitor/bark.env
+python3 /opt/ec20-monitor/watchdog.py --self-test   # 查看隧道 / 52060 / VPS 自身检查结果
+python3 /opt/ec20-monitor/watchdog.py --test-push   # 测试 Bark 推送
+cat > /etc/cron.d/ec20-monitor <<'EOF'
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+* * * * * root /usr/bin/python3 /opt/ec20-monitor/watchdog.py >> /opt/ec20-monitor/cron.log 2>&1
+EOF
+```
+
+> `bark.env` 可选键：`NAS_WG_IP`（默认 `10.66.0.2`）、`SIP_PORT`（默认 `52060`）、`RTP_PORT_RANGE`（默认 `42077:42126`）。
+
+---
+
 ## 模块单独复用
 
 - **来电识别**：`scripts/callerid.py` + `scripts/phone.dat` 可单独测试：
@@ -148,6 +214,7 @@ docker exec ec20-gateway fail2ban-client status asterisk
   python3 scripts/callerid.py --debug 13800138000
   ```
 - **多语言验证码推送**：`scripts/notify.py` 独立支持 Bark / 企业微信 / 飞书 / Telegram。
+- **异常监控**：`monitor/monitor.py`（NAS 宿主侧）与 `vps/watchdog.py`（VPS 侧）可单独部署，均支持 `--test-push` 自测，共用 Bark 独立分组「EC20 监控」。
 
 ---
 
