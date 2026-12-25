@@ -40,7 +40,8 @@ BARK_TIMEOUT = 8
 
 FAIL_THRESHOLD = 2
 ALERT_REMINDER = 3600
-WG_STALE_AFTER = 180        # NAS sends a keepalive every 15s
+RECOVERY_OK_STREAK = 3      # consecutive OK checks required before pushing "recovered"
+WG_STALE_AFTER = 180        # NAS sends a keepalive every 3s
 DISK_MAX_PERCENT = 90.0
 LOG_MAX_BYTES = 1048576
 
@@ -128,15 +129,21 @@ class AlertBook:
 
     def check(self, check_id, ok, name, title="", body="", critical=True):
         c = self.state["checks"].setdefault(
-            check_id, {"fails": 0, "alerted": False, "last_alert": 0}
+            check_id, {"fails": 0, "alerted": False, "last_alert": 0, "ok_streak": 0}
         )
         if ok:
-            if c.get("alerted"):
-                self.emit(f"✅ 已恢复：{name}", f"恢复时间: {now_str(self.now)}")
             c["fails"] = 0
-            c["alerted"] = False
-            c["last_alert"] = 0
+            if c.get("alerted"):
+                c["ok_streak"] = c.get("ok_streak", 0) + 1
+                if c["ok_streak"] >= RECOVERY_OK_STREAK:
+                    if self.emit(f"✅ 已恢复：{name}", f"恢复时间: {now_str(self.now)}"):
+                        c["alerted"] = False
+                        c["last_alert"] = 0
+                        c["ok_streak"] = 0
+            else:
+                c["ok_streak"] = 0
             return
+        c["ok_streak"] = 0
         c["fails"] = c.get("fails", 0) + 1
         if c["fails"] < FAIL_THRESHOLD:
             return
@@ -174,6 +181,19 @@ def probe_tunnel(now):
     if age > WG_STALE_AFTER:
         return False, f"最近握手在 {age} 秒前（阈值 {WG_STALE_AFTER}s）"
     return True, f"最近握手 {age} 秒前"
+
+
+def probe_ping(host, timeout=2):
+    try:
+        r = subprocess.run(
+            ["ping", "-c", "1", "-W", str(timeout), host],
+            capture_output=True,
+            text=True,
+            timeout=timeout + 2,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
 
 
 def probe_sip(nas_ip, sip_port):
@@ -306,17 +326,28 @@ def main():
         critical=True,
     )
 
+    sip_ok = None
+    kind = "skipped"
+    sip_detail = ""
+    ping_ok = None
     if tunnel_ok:
         sip_ok, kind, sip_detail = probe_sip(nas_wg_ip, sip_port)
         if sip_ok:
             book.check("sip_port", True, name="SIP 52060 服务")
         elif kind == "tcp_fail":
+            ping_ok = probe_ping(nas_wg_ip)
+            if ping_ok:
+                title = "⛔ 隧道通但 SIP 52060 不可达（容器/Asterisk 异常）"
+                extra = f"VPS ping {nas_wg_ip}: 通"
+            else:
+                title = "⛔ EC20 隧道丢包/中断：ping 与 SIP 52060 均失败"
+                extra = f"VPS ping {nas_wg_ip}: 失败（优先排查 WireGuard/NAT/主路由）"
             book.check(
                 "sip_port",
                 False,
                 name="SIP 52060 服务",
-                title="⛔ 隧道通但 SIP 52060 不可达（容器/Asterisk 异常）",
-                body=f"{sip_detail}\n时间: {now_str(now)}",
+                title=title,
+                body=f"{sip_detail}\n{extra}\n时间: {now_str(now)}",
                 critical=True,
             )
         else:
@@ -341,7 +372,10 @@ def main():
 
     state["last_run"] = now
     save_state(state)
-    log(f"run: tunnel_ok={tunnel_ok} pushed={book.sent}")
+    sip_status = "skipped" if not tunnel_ok else ("ok" if sip_ok else kind)
+    log(f"run: tunnel_ok={tunnel_ok} sip={sip_status} pushed={book.sent}")
+    if not tunnel_ok or (tunnel_ok and not sip_ok):
+        log(f"check: tunnel=({tunnel_detail}) sip=({sip_detail}) ping_ok={ping_ok}")
     return 0
 
 

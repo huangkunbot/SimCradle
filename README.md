@@ -6,7 +6,7 @@
 
 - **锁屏原生全屏来电振铃**（iOS CallKit + Groundwire 云端推送，VoLTE 双向高清语音）
 - **统一双向收发短信**（所有短信通过 SIP `MESSAGE` 直进 **Groundwire** 聊天气泡并触发系统推送；**推送失败自动兜底 Bark**；亦附 `send_sms.py` CLI）
-- **陌生来电实时识别**（内置离线 `phone.dat` **49 万+ 省市号段** + 常见客服热线 + 360 在线骚扰/快递/企业标记 + SQLite 缓存 + `1.2s` 硬超时兜底，锁屏同时显示 **`号码 + 识别标签`**）
+- **陌生来电实时识别**（内置离线 `phone.dat` **51 万+ 省市号段** + 常见客服/保险/平台热线白名单 + 360 在线标记（官方客服优先 + 标记人数门槛防误标）+ SQLite 缓存 + `1.2s` 硬超时兜底，锁屏同时显示 **`号码 + 识别标签`**）
 - **Bark 自动兜底与多语言验证码助手**（默认 `BARK_SMS_MODE=fallback_only`：全部短信含验证码统一由 Groundwire 接收，iOS 可直接读取 Groundwire 通知中的验证码；仅在 SIP 推送失败时自动兜底推 Bark，并支持 **简繁中文 / 日文 / 英文** 及 `G-123456` / `123-456` / `123 456` 拆分码置顶与一键复制）
 - **无公网 IP 友好 & 高负载防卡死**（容器内 WireGuard 隧道 + 国内便宜 VPS 纯 DNAT 保留真实 IP + cgroup v2 硬锁禁止 Swap）
 - **异常监控 + 恢复通知**（NAS 宿主侧 `monitor/monitor.py` + VPS 侧 `vps/watchdog.py` 双向 deadman，模组/信号/隧道/短信投递/证书/fail2ban/磁盘异常与恢复推送到 Bark 独立分组「EC20 监控」）
@@ -21,7 +21,7 @@
 flowchart LR
     SIM["实体 SIM 卡"] --> EC20["Quectel EC20 4G 模组\n(VoLTE / UAC 声卡 / ttyUSB3)"]
     EC20 --> NAS["家用 NAS (Docker: ec20-gateway)\nAsterisk 20 + chan_quectel\ncallerid.py (phone.dat + 360)\nnotify.py (Bark/WeCom/Feishu/TG)"]
-    NAS <-->|"WireGuard UDP 51820\n15s Keepalive"| VPS["云服务器 VPS (¥99/年)\n纯 iptables DNAT\n保留真实客户端 IP"]
+    NAS <-->|"WireGuard UDP 51820\n3s Keepalive"| VPS["云服务器 VPS (¥99/年)\n纯 iptables DNAT\n保留真实客户端 IP"]
     VPS <-->|"SIP TLS 52060 + SRTP\n含 SIP MESSAGE 发短信"| GW["iPhone Groundwire\n(PushKit + CallKit)"]
     NAS -.->|"HTTPS 秒推"| Bark["iPhone Bark\n验证码置顶 + 一键复制"]
 ```
@@ -144,12 +144,12 @@ docker exec ec20-gateway fail2ban-client status asterisk
 
 ## 可选：异常监控（Bark 告警）
 
-网关自带双向 deadman 监控，异常与恢复都通过 **Bark 独立分组「EC20 监控」** 推送（与短信/来电通知分组分离，便于单独静音）。防抖设计：连续 2 次检查失败才告警、持续异常每 1 小时提醒、恢复时推送「已恢复」，避免抖动刷屏。
+网关自带双向 deadman 监控，异常与恢复都通过 **Bark 独立分组「EC20 监控」** 推送（与短信/来电通知分组分离，便于单独静音）。防抖设计：连续 2 次检查失败才告警、持续异常每 1 小时提醒、连续 3 次检查正常才推送「已恢复」（避免阈值抖动刷屏）。
 
 | 侧 | 脚本 | 检查项 |
 | :--- | :--- | :--- |
-| **NAS 宿主**（用户级 systemd 循环，约 60s） | `monitor/monitor.py` | 容器存活/重启；**宿主负载/内存压力**（`load1 > max(8, 2×核数)`、`MemAvailable < 512 MB` 或 `PSI memory full avg10 ≥ 20%`）；**`docker exec` 批处理耗时 > 5s**（Immich 等后台任务拖慢网关的预警；`docker inspect` 超时单独告警，不再误报容器未运行）；模组状态（`GSM not registered` 等）、`Ring/Dialing/SMS` 长时间卡死、RSSI 过低；WireGuard 握手 + `ping 10.66.0.1`；fail2ban 封禁数；TLS 证书有效期；`events.log` 新增 `sip=FAILED` / `LATE_SUCCESS` 延迟过长；VPS 公网 TCP 探测；`/volume1` `/volume2` 磁盘占用 |
-| **VPS**（`/etc/cron.d` 每分钟） | `vps/watchdog.py` | WireGuard 最近握手超时（NAS 关机/断网/容器停止时由 VPS 侧告警）；隧道通但 `10.66.0.2:52060` TCP/TLS 探测失败（Asterisk 故障）；VPS 自身 `wg0` / `ip_forward` / DNAT 规则 / 磁盘 |
+| **NAS 宿主**（用户级 systemd 循环，约 60s） | `monitor/monitor.py` | 容器存活/重启；**宿主负载/内存压力**（`load1 > max(8, 2×核数)`、`MemAvailable < 512 MB` 或 `PSI memory full avg10 ≥ 40%`）；**`docker exec` 批处理耗时 > 5s**（Immich 等后台任务拖慢网关的预警；`docker inspect` 超时单独告警，不再误报容器未运行）；模组状态（`GSM not registered` 等）、`Ring/Dialing/SMS` 长时间卡死、RSSI 过低；WireGuard 握手 + `ping 10.66.0.1`（**连续异常自动刷新 `wg0` 端口重连自愈，通话中跳过、5 分钟冷却**）；fail2ban 封禁数；TLS 证书有效期；`events.log` 新增 `sip=FAILED` / `LATE_SUCCESS` 延迟过长；VPS 公网 TCP 探测；`/volume1` `/volume2` 磁盘占用 |
+| **VPS**（`/etc/cron.d` 每分钟） | `vps/watchdog.py` | WireGuard 最近握手超时（NAS 关机/断网/容器停止时由 VPS 侧告警）；隧道通但 `10.66.0.2:52060` TCP/TLS 探测失败（同时 ping `10.66.0.2` 区分隧道丢包/Asterisk 故障）；VPS 自身 `wg0` / `ip_forward` / DNAT 规则 / 磁盘 |
 
 两侧互为盲区补位：NAS 侧断网或网关容器停止时由 VPS 侧告警；VPS 宕机时由 NAS 宿主侧 `vps_public` 告警（走家庭宽带，不依赖隧道）。
 

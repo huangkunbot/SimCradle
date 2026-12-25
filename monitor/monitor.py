@@ -39,8 +39,12 @@ BARK_TIMEOUT = 8
 
 FAIL_THRESHOLD = 2          # consecutive failures before alerting
 ALERT_REMINDER = 3600       # re-alert interval while a problem persists
+RECOVERY_OK_STREAK = 3      # consecutive OK checks required before pushing "recovered"
 BUSY_ALERT_AFTER = 300      # Ring/Waiting/Dialing/SMS longer than this = stuck
-WG_STALE_AFTER = 180        # wireguard latest-handshake age (keepalive 15s)
+WG_STALE_AFTER = 180        # wireguard latest-handshake age (keepalive 3s)
+WG_HEAL_AFTER_FAILS = 2         # attempt auto-heal starting on the 2nd consecutive tunnel failure
+WG_HEAL_COOLDOWN = 300          # minimum seconds between auto-heal attempts
+WG_HEAL_TIMEOUT = 25            # docker exec timeout for wg0 heal sequence
 RSSI_MIN = 8
 CERT_MIN_DAYS = 14
 F2B_BANNED_MAX = 20
@@ -52,7 +56,7 @@ EXEC_SLOW_AFTER = 5.0           # docker exec batch round-trip; baseline ~0.3-0.
 HOST_LOAD_MAX = 8.0             # load1 alert floor; effective = max(HOST_LOAD_MAX, ncpu * HOST_LOAD_PER_CPU)
 HOST_LOAD_PER_CPU = 2.0
 HOST_MEM_AVAILABLE_MIN_MB = 512
-HOST_PSI_MEM_FULL_MAX = 20.0
+HOST_PSI_MEM_FULL_MAX = 40.0    # memory full avg10 (20-35% is normal bursty Immich thumbnailing)
 EVENTS_READ_MAX_BYTES = 1048576
 LOG_MAX_BYTES = 1048576
 
@@ -178,15 +182,21 @@ class AlertBook:
 
     def check(self, check_id, ok, name, title="", body="", critical=True):
         c = self.state["checks"].setdefault(
-            check_id, {"fails": 0, "alerted": False, "last_alert": 0}
+            check_id, {"fails": 0, "alerted": False, "last_alert": 0, "ok_streak": 0}
         )
         if ok:
-            if c.get("alerted"):
-                self.emit(f"✅ 已恢复：{name}", f"恢复时间: {now_str(self.now)}")
             c["fails"] = 0
-            c["alerted"] = False
-            c["last_alert"] = 0
+            if c.get("alerted"):
+                c["ok_streak"] = c.get("ok_streak", 0) + 1
+                if c["ok_streak"] >= RECOVERY_OK_STREAK:
+                    if self.emit(f"✅ 已恢复：{name}", f"恢复时间: {now_str(self.now)}"):
+                        c["alerted"] = False
+                        c["last_alert"] = 0
+                        c["ok_streak"] = 0
+            else:
+                c["ok_streak"] = 0
             return
+        c["ok_streak"] = 0
         c["fails"] = c.get("fails", 0) + 1
         if c["fails"] < FAIL_THRESHOLD:
             return
@@ -369,6 +379,73 @@ def scan_events(state):
     return alerts
 
 
+WG_HEAL_SCRIPT = r'''
+old_port=$(wg show wg0 listen-port 2>/dev/null || echo unknown)
+method=port_refresh
+wg set wg0 listen-port 0
+sleep 4
+ping -c 2 -W 2 10.66.0.1 >/dev/null 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  method=setconf
+  wg setconf wg0 /etc/wireguard/wg0.conf && wg set wg0 listen-port 0
+  sleep 4
+  ping -c 2 -W 2 10.66.0.1 >/dev/null 2>&1
+  rc=$?
+fi
+new_port=$(wg show wg0 listen-port 2>/dev/null || echo unknown)
+echo "method=$method"
+echo "old_port=$old_port"
+echo "new_port=$new_port"
+echo "ping_rc=$rc"
+echo @@WG
+wg show wg0 latest-handshakes 2>&1
+'''
+
+
+def parse_wg_heal_output(text, now):
+    meta = {}
+    wg_lines = []
+    in_wg = False
+    for line in text.splitlines():
+        if line.strip() == "@@WG":
+            in_wg = True
+            continue
+        if in_wg:
+            wg_lines.append(line)
+        elif "=" in line:
+            k, v = line.split("=", 1)
+            meta[k.strip()] = v.strip()
+    new_ping_ok = meta.get("ping_rc") == "0"
+    new_age = parse_wg_age("\n".join(wg_lines), now)
+    healed = new_ping_ok and (new_age is not None and new_age <= WG_STALE_AFTER)
+    method = meta.get("method", "unknown")
+    old_port = meta.get("old_port", "?")
+    new_port = meta.get("new_port", "?")
+    age_str = "从未" if new_age is None else f"{new_age}s前"
+    detail = f"method={method} port={old_port}->{new_port} ping={'OK' if new_ping_ok else 'FAIL'} handshake={age_str}"
+    return healed, detail, new_age, new_ping_ok
+
+
+def heal_wireguard(now):
+    try:
+        r = subprocess.run(
+            [DOCKER, "exec", CONTAINER, "sh", "-c", WG_HEAL_SCRIPT],
+            capture_output=True,
+            text=True,
+            timeout=WG_HEAL_TIMEOUT,
+        )
+        out = r.stdout or ""
+        if "@@WG" not in out:
+            err = (r.stderr or "").strip()[:200] or f"rc={r.returncode}"
+            return False, f"exec异常: {err}", None, False
+        return parse_wg_heal_output(out, now)
+    except subprocess.TimeoutExpired:
+        return False, f"docker exec 超时({WG_HEAL_TIMEOUT}s)", None, False
+    except Exception as e:
+        return False, str(e)[:200], None, False
+
+
 def run_container_checks(book, state, now):
     container_running = False
     started_at = ""
@@ -543,6 +620,33 @@ def run_container_checks(book, state, now):
     m = re.search(r"ping_rc=(\d+)", sections.get("PING", ""))
     ping_ok = bool(m and m.group(1) == "0")
     tunnel_ok = (wg_age is not None and wg_age <= WG_STALE_AFTER) and ping_ok
+    modem_free = (q is None) or (q["state"] == "Free")
+    prev_fails = state.get("checks", {}).get("tunnel", {}).get("fails", 0)
+    last_heal = state.get("last_wg_heal", 0)
+    heal_note = ""
+    if not tunnel_ok and (prev_fails + 1) >= WG_HEAL_AFTER_FAILS:
+        if not modem_free:
+            log(f"wg auto-heal skipped: modem state={q['state']}")
+            heal_note = f"\n自动重连已跳过（模组状态: {q['state']}）"
+        elif now - last_heal < WG_HEAL_COOLDOWN:
+            log(f"wg auto-heal skipped: cooldown ({now - last_heal}s < {WG_HEAL_COOLDOWN}s)")
+        else:
+            state["last_wg_heal"] = now
+            healed, detail, new_age, new_ping = heal_wireguard(now)
+            log(f"wg auto-heal: healed={healed} {detail}")
+            if healed:
+                tunnel_ok = True
+                wg_age = new_age
+                ping_ok = new_ping
+                book.event(
+                    "wg_auto_heal",
+                    "🔧 WireGuard 隧道已自动重连",
+                    f"检测到 10.66.0.1 连续不可达，已自动刷新 wg0 端口并恢复连通。\n{detail}\n时间: {now_str(now)}",
+                    critical=False,
+                    cooldown=WG_HEAL_COOLDOWN,
+                )
+            else:
+                heal_note = f"\n已尝试自动重连但仍失败（{detail}）"
     book.check(
         "tunnel",
         tunnel_ok,
@@ -550,7 +654,8 @@ def run_container_checks(book, state, now):
         title="⛔ WireGuard 隧道异常（10.66.0.1 不可达）",
         body=(
             f"最近握手: {('从未' if wg_age is None else str(wg_age) + ' 秒前')}\n"
-            f"ping 10.66.0.1: {'OK' if ping_ok else 'FAIL'}\n"
+            f"ping 10.66.0.1: {'OK' if ping_ok else 'FAIL'}"
+            f"{heal_note}\n"
             f"时间: {now_str(now)}"
         ),
         critical=True,

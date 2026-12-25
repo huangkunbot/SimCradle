@@ -113,7 +113,7 @@ PublicKey = ${WG_VPS_PUBKEY}
 PresharedKey = ${WG_PSK}
 Endpoint = ${VPS_PUBLIC_IP}:${WG_PORT:-51820}
 AllowedIPs = 0.0.0.0/0
-PersistentKeepalive = ${WG_KEEPALIVE:-15}
+PersistentKeepalive = ${WG_KEEPALIVE:-3}
 EOF
 chmod 600 wg/wg0.conf
 

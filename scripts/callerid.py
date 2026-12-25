@@ -21,6 +21,9 @@ TTL_FALLBACK = 1 * 86400
 WALL_TIMEOUT = 1.2
 REQ_TIMEOUT = (0.6, 1.0)
 MAX_LABEL_LEN = 28
+MIN_FRAUD_COUNT = 50
+MIN_MARK_COUNT = 20
+FRAUD_KEYWORDS = ("疑似诈骗", "诈骗电话", "诈骗")
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -77,6 +80,23 @@ HOTLINES = {
     "12345": "政务热线",
     "12315": "消协热线",
     "96110": "反诈预警",
+    # Insurance / Finance / Platforms / Express
+    "10108888": "太平洋车险",
+    "95500": "太平洋保险",
+    "95518": "中国人保",
+    "95519": "中国人寿",
+    "95522": "泰康保险",
+    "95516": "中国银联",
+    "950618": "京东客服",
+    "95118": "京东金融",
+    "95010": "携程客服",
+    "10106666": "携程客服",
+    "4000000999": "滴滴客服",
+    "4006668800": "Apple客服",
+    "95320": "极兔速递",
+    "95353": "德邦快递",
+    "9519666": "菜鸟客服",
+    "4009309303": "爱回收",
 }
 
 AREA_CODES = {
@@ -414,7 +434,17 @@ def html_to_text(fragment):
 def parse_so_card(html_text):
     cleaned = re.sub(r"<style.*?</style>|<script.*?</script>", "", html_text, flags=re.S | re.I)
 
-    # 1. Check mohe-mobilecheck (360手机卫士号码卡片)
+    # 1. Check mohe-biu_kefudianhua (官方客服卡片) FIRST so crowd tags cannot override official hotlines
+    kf = extract_div_by_id(cleaned, "mohe-biu_kefudianhua")
+    if kf:
+        title_m = re.search(r"<h3[^>]*>(.*?)</h3>", kf, flags=re.S | re.I)
+        if title_m:
+            t = html_to_text(title_m.group(1))
+            t = re.sub(r"(?:官方)?(?:客服电话|电话|热线).*$", "", t).strip(" -_—")
+            if t and len(t) <= 18:
+                return t, "360_kefu", ""
+
+    # 2. Check mohe-mobilecheck (360手机卫士号码卡片)
     mc = extract_div_by_id(cleaned, "mohe-mobilecheck")
     if mc:
         mc_text = html_to_text(mc)
@@ -425,6 +455,7 @@ def parse_so_card(html_text):
 
         count_m = re.search(r"被\s*(\d+)\s*位.{0,12}?标记", mc_text)
         count = count_m.group(1) if count_m else ""
+        count_int = int(count) if count and count.isdigit() else 0
 
         mark = ""
         for cls_pat in [
@@ -447,17 +478,18 @@ def parse_so_card(html_text):
                             break
 
         if not mark:
-            for kw in MARK_KEYWORDS:
-                if kw in mc_text_clean:
-                    mark = kw
-                    break
-
-        if not mark and count:
             m_tag = re.search(r"标记为\s*([^\s，,。；;]{2,10})", mc_text_clean)
             if m_tag:
                 mark = m_tag.group(1)
-            else:
-                mark = "疑似骚扰"
+
+        # Suppress low-confidence crowd-sourced marks to avoid false fraud/spam labels
+        if mark:
+            if any(fk in mark for fk in FRAUD_KEYWORDS):
+                if count_int < MIN_FRAUD_COUNT:
+                    mark = ""
+            elif any(kw in mark for kw in MARK_KEYWORDS):
+                if count_int < MIN_MARK_COUNT:
+                    mark = ""
 
         loc = ""
         sp_m = re.search(r'class="[^"]*mh-des-sp[^"]*"[^>]*>(.*?)<', mc, flags=re.S | re.I)
@@ -480,18 +512,7 @@ def parse_so_card(html_text):
         if loc:
             return "", "", loc
 
-    # 2. Check mohe-biu_kefudianhua (官方客服卡片)
-    kf = extract_div_by_id(cleaned, "mohe-biu_kefudianhua")
-    if kf:
-        title_m = re.search(r"<h3[^>]*>(.*?)</h3>", kf, flags=re.S | re.I)
-        if title_m:
-            t = html_to_text(title_m.group(1))
-            t = re.sub(r"(?:官方)?(?:客服电话|电话|热线).*$", "", t).strip(" -_—")
-            if t and len(t) <= 18:
-                return t, "360_kefu", ""
-
     return "", "", ""
-
 
 def fetch_so_mark(num, out, debug_info):
     t0 = time.time()
